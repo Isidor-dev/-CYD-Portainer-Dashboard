@@ -1,0 +1,999 @@
+
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <TFT_eSPI.h>
+#include <SPI.h>
+#include <XPT2046_Touchscreen.h>
+
+// =====================================
+// KONFIGURATION
+// =====================================
+
+const char* WIFI_SSID = "DEINE_SSID";
+const char* WIFI_PASS = "DEIN_WLAN_PASSWORT";
+
+// Hier deine funktionierende Portainer-Adresse eintragen
+const char* PORTAINER_URL = "http://<IP-PORTAINER-(MASTER)>:<PORT>";
+const char* API_KEY = "DEIN_PORTAINER_ACCESS_TOKEN (ptr....)";
+
+const bool INVERT_COLORS = true;
+
+const uint32_t UPDATE_MS = 10000;
+
+constexpr int MAX_HOSTS = 6;
+constexpr int MAX_CONTAINERS = 60;
+constexpr int TILES_PER_PAGE = 6;
+
+// =====================================
+// TOUCH HARDWARE
+// =====================================
+
+#define TOUCH_CS 33
+#define TOUCH_IRQ 36
+#define TOUCH_CLK 25
+#define TOUCH_MOSI 32
+#define TOUCH_MISO 39
+
+SPIClass touchSPI(VSPI);
+XPT2046_Touchscreen touch(TOUCH_CS, TOUCH_IRQ);
+
+const int TOUCH_X_MIN = 300;
+const int TOUCH_X_MAX = 3800;
+
+const bool TOUCH_SWAP_XY = false;
+const bool TOUCH_REVERSE_X = false;
+
+// =====================================
+// DISPLAY
+// =====================================
+
+TFT_eSPI tft = TFT_eSPI();
+
+const uint16_t BG       = TFT_BLACK;
+const uint16_t PANEL    = 0x18C3;
+const uint16_t HEADER   = TFT_BLACK;
+const uint16_t BORDER   = 0x3186;
+const uint16_t WHITE_C  = TFT_WHITE;
+const uint16_t MUTED    = 0xA534;
+const uint16_t GREEN_C  = 0x366A;
+const uint16_t RED_C    = 0xF926;
+const uint16_t YELLOW_C = 0xFE80;
+
+// =====================================
+// DATENSTRUKTUREN
+// =====================================
+
+struct ContainerInfo {
+  String name;
+  String state;
+};
+
+struct HostInfo {
+  int id = 0;
+  int type = 0;
+
+  String name;
+
+  bool online = false;
+  bool apiOK = false;
+
+  int total = 0;
+  int running = 0;
+  int stored = 0;
+
+  String error;
+
+  ContainerInfo containers[MAX_CONTAINERS];
+};
+
+HostInfo hosts[MAX_HOSTS];
+
+int hostCount = 0;
+int currentPage = 0;
+
+bool dataLoaded = false;
+
+String lastError;
+String lastSignature;
+
+uint32_t lastUpdate = 0;
+uint32_t lastTouch = 0;
+
+bool touchWasDown = false;
+
+// =====================================
+// HILFSFUNKTIONEN
+// =====================================
+
+String shorten(String s, int maxLen) {
+  if (maxLen <= 3) return s.substring(0, maxLen);
+  if ((int)s.length() <= maxLen) return s;
+
+  return s.substring(0, maxLen - 3) + "...";
+}
+
+uint16_t stateColor(const String& state) {
+  if (state == "running") return GREEN_C;
+
+  if (state == "restarting" || state == "paused")
+    return YELLOW_C;
+
+  return RED_C;
+}
+
+String stateText(const String& state) {
+  if (state == "running") return "RUNNING";
+  if (state == "restarting") return "RESTART";
+  if (state == "paused") return "PAUSED";
+  if (state == "exited") return "STOPPED";
+  if (state == "created") return "CREATED";
+  if (state == "dead") return "DEAD";
+
+  return shorten(state, 12);
+}
+
+// =====================================
+// PORTAINER API
+// =====================================
+
+bool apiGet(
+  const String& path,
+  JsonDocument& doc,
+  bool isContainerList = false
+) {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    lastError = "WLAN offline";
+    return false;
+  }
+
+  WiFiClient client;
+  HTTPClient http;
+
+  http.useHTTP10(true);
+  http.setTimeout(7000);
+
+  String url = String(PORTAINER_URL) + path;
+
+  if (!http.begin(client, url)) {
+    lastError = "HTTP Verbindung fehlgeschlagen";
+    return false;
+  }
+
+  http.addHeader("X-API-Key", API_KEY);
+
+  int code = http.GET();
+
+  Serial.printf(
+    "GET %s -> %d\n",
+    url.c_str(),
+    code
+  );
+
+  if (code != 200) {
+    lastError = code < 0
+      ? http.errorToString(code)
+      : "HTTP " + String(code);
+
+    http.end();
+    return false;
+  }
+
+  DeserializationError err;
+
+  if (isContainerList) {
+
+    JsonDocument filter;
+
+    filter[0]["Names"][0] = true;
+    filter[0]["State"] = true;
+
+    err = deserializeJson(
+      doc,
+      http.getStream(),
+      DeserializationOption::Filter(filter)
+    );
+
+  } else {
+
+    // Felder der Umgebungsliste beschraenken
+    JsonDocument filter;
+
+    filter[0]["Id"] = true;
+    filter[0]["Name"] = true;
+    filter[0]["Type"] = true;
+    filter[0]["Status"] = true;
+    filter[0]["Heartbeat"] = true;
+
+    err = deserializeJson(
+      doc,
+      http.getStream(),
+      DeserializationOption::Filter(filter)
+    );
+  }
+
+  http.end();
+
+  if (err) {
+    lastError = String("JSON: ") + err.c_str();
+    return false;
+  }
+
+  return true;
+}
+
+// =====================================
+// DATEN LADEN
+// =====================================
+
+void loadData() {
+
+  lastError = "";
+  dataLoaded = false;
+  hostCount = 0;
+
+  JsonDocument endpoints;
+
+  if (!apiGet(
+    "/api/endpoints?excludeSnapshots=true",
+    endpoints
+  )) return;
+
+  if (!endpoints.is<JsonArray>()) {
+    lastError = "Endpoint JSON ungueltig";
+    return;
+  }
+
+  for (JsonObject ep : endpoints.as<JsonArray>()) {
+
+    int type = ep["Type"] | 0;
+
+    // Docker direkt, Agent, Edge Agent
+    if (type != 1 && type != 2 && type != 4)
+      continue;
+
+    if (hostCount >= MAX_HOSTS) break;
+
+    HostInfo& h = hosts[hostCount++];
+
+    h.id = ep["Id"] | 0;
+    h.type = type;
+    h.name = ep["Name"].as<String>();
+
+    h.total = 0;
+    h.running = 0;
+    h.stored = 0;
+    h.apiOK = false;
+    h.error = "";
+
+    if (type == 4) {
+      h.online = ep["Heartbeat"] | false;
+    } else {
+      h.online = (ep["Status"] | 0) == 1;
+    }
+
+    Serial.printf(
+      "Host: %s | ID: %d | Typ: %d | Online: %s\n",
+      h.name.c_str(),
+      h.id,
+      h.type,
+      h.online ? "JA" : "NEIN"
+    );
+
+    if (!h.online) {
+      h.error = "Host offline";
+      continue;
+    }
+
+    JsonDocument containers;
+
+    String path =
+      "/api/endpoints/" +
+      String(h.id) +
+      "/docker/containers/json?all=true";
+
+    if (!apiGet(path, containers, true)) {
+      h.error = lastError;
+      continue;
+    }
+
+    if (!containers.is<JsonArray>()) {
+      h.error = "Container JSON ungueltig";
+      continue;
+    }
+
+    h.apiOK = true;
+
+    for (JsonObject c : containers.as<JsonArray>()) {
+
+      String name = "Unbekannt";
+      String state = c["State"] | "unknown";
+
+      JsonArray names = c["Names"].as<JsonArray>();
+
+      if (!names.isNull() && names.size() > 0) {
+        name = names[0].as<String>();
+
+        if (name.startsWith("/"))
+          name.remove(0, 1);
+      }
+
+      h.total++;
+
+      if (state == "running")
+        h.running++;
+
+      if (h.stored < MAX_CONTAINERS) {
+        h.containers[h.stored].name = name;
+        h.containers[h.stored].state = state;
+        h.stored++;
+      }
+    }
+  }
+
+  dataLoaded = true;
+
+  Serial.printf(
+    "Hostanzahl: %d | Freier RAM: %u\n",
+    hostCount,
+    ESP.getFreeHeap()
+  );
+}
+
+// =====================================
+// ÄNDERUNGEN ERKENNEN
+// =====================================
+
+String getSignature() {
+
+  String sig =
+    String(dataLoaded) + "|" +
+    String(hostCount) + "|" +
+    lastError + "|" +
+    String(WiFi.status() == WL_CONNECTED);
+
+  for (int i = 0; i < hostCount; i++) {
+
+    HostInfo& h = hosts[i];
+
+    sig += "|" + String(h.id);
+    sig += "|" + h.name;
+    sig += "|" + String(h.online);
+    sig += "|" + String(h.apiOK);
+    sig += "|" + String(h.total);
+    sig += "|" + String(h.running);
+    sig += "|" + String(h.stored);
+    sig += "|" + h.error;
+
+    for (int j = 0; j < h.stored; j++) {
+      sig += "|" + h.containers[j].name;
+      sig += ":" + h.containers[j].state;
+    }
+  }
+
+  return sig;
+}
+
+// =====================================
+// SEITENVERWALTUNG
+// =====================================
+
+int pagesForHost(int hostIndex) {
+
+  return max(
+    1,
+    (hosts[hostIndex].stored + TILES_PER_PAGE - 1)
+      / TILES_PER_PAGE
+  );
+}
+
+int totalPages() {
+
+  // Seite 0 ist immer die Gesamtuebersicht
+  int pages = 1;
+
+  for (int i = 0; i < hostCount; i++) {
+    pages += pagesForHost(i);
+  }
+
+  return pages;
+}
+
+void resolvePage(int& hostIndex, int& subPage) {
+
+  hostIndex = 0;
+  subPage = 0;
+
+  // Seite 0 ist die Uebersicht, daher -1
+  int offset = currentPage - 1;
+
+  for (int i = 0; i < hostCount; i++) {
+
+    int count = pagesForHost(i);
+
+    if (offset < count) {
+      hostIndex = i;
+      subPage = offset;
+      return;
+    }
+
+    offset -= count;
+  }
+}
+
+// =====================================
+// DISPLAY ELEMENTE
+// =====================================
+
+void drawHeader(
+  const String& title,
+  const String& subtitle
+) {
+
+  tft.fillScreen(BG);
+
+  tft.setTextColor(WHITE_C, BG);
+  tft.drawString(shorten(title, 28), 9, 5, 2);
+
+  bool wifiOK = WiFi.status() == WL_CONNECTED;
+
+  tft.fillCircle(
+    309,
+    13,
+    4,
+    wifiOK ? GREEN_C : RED_C
+  );
+
+  tft.setTextColor(MUTED, BG);
+  tft.drawString(shorten(subtitle, 46), 9, 29, 1);
+
+  tft.drawFastHLine(8, 43, 304, BORDER);
+}
+
+void drawFooter() {
+
+  tft.fillRect(0, 216, 320, 24, BG);
+  tft.drawFastHLine(8, 216, 304, BORDER);
+
+  tft.setTextColor(WHITE_C, BG);
+  tft.drawString("<", 10, 221, 2);
+  tft.drawRightString(">", 310, 221, 2);
+
+  tft.setTextColor(MUTED, BG);
+
+  String pageText =
+    "Seite " + String(currentPage + 1) +
+    "/" + String(totalPages());
+
+  tft.drawCentreString(pageText, 160, 224, 1);
+}
+
+// =====================================
+// STATUSKACHEL
+// =====================================
+
+void drawStatTile(
+  int x,
+  const String& label,
+  int value,
+  uint16_t color
+) {
+
+  const int y = 53;
+  const int w = 98;
+  const int h = 66;
+
+  tft.fillRoundRect(x, y, w, h, 7, PANEL);
+
+  tft.setTextColor(color, PANEL);
+
+  tft.drawCentreString(
+    String(value),
+    x + w / 2,
+    y + 7,
+    4
+  );
+
+  tft.setTextColor(MUTED, PANEL);
+
+  tft.drawCentreString(
+    label,
+    x + w / 2,
+    y + 48,
+    1
+  );
+}
+
+// =====================================
+// HOSTKACHEL
+// =====================================
+
+void drawHostCard(
+  int x,
+  int y,
+  int w,
+  const HostInfo& h
+) {
+
+  tft.fillRoundRect(x, y, w, 48, 6, PANEL);
+
+  bool usable = h.online && h.apiOK;
+
+  uint16_t color =
+    usable ? GREEN_C :
+    h.online ? YELLOW_C : RED_C;
+
+  tft.fillCircle(x + 12, y + 15, 4, color);
+
+  tft.setTextColor(WHITE_C, PANEL);
+
+  tft.drawString(
+    shorten(h.name, w <= 150 ? 15 : 34),
+    x + 22,
+    y + 7,
+    2
+  );
+
+  String status;
+
+  if (!h.online) {
+    status = "OFFLINE";
+  } else if (!h.apiOK) {
+    status = "API FEHLER";
+  } else {
+    status =
+      String(h.running) + "/" +
+      String(h.total) + " running";
+  }
+
+  tft.setTextColor(MUTED, PANEL);
+  tft.drawString(status, x + 22, y + 30, 1);
+}
+
+// =====================================
+// GESAMTÜBERSICHT - SEITE 1
+// =====================================
+
+void drawOverview() {
+
+  drawHeader(
+    "PORTAINER MONITOR",
+    ""
+  );
+
+  int total = 0;
+  int running = 0;
+  int other = 0;
+  int online = 0;
+
+  for (int i = 0; i < hostCount; i++) {
+
+    HostInfo& h = hosts[i];
+
+    // Nur erfolgreich abgefragte Hosts zaehlen.
+    if (h.online && h.apiOK) {
+
+      online++;
+
+      total += h.total;
+      running += h.running;
+      other += h.total - h.running;
+    }
+  }
+
+  drawStatTile(8, "TOTAL", total, WHITE_C);
+  drawStatTile(111, "RUNNING", running, GREEN_C);
+  drawStatTile(214, "OTHER", other, YELLOW_C);
+
+  tft.setTextColor(MUTED, BG);
+  tft.drawString("DOCKER HOSTS", 10, 129, 2);
+
+  // Maximal 4 Hosts in der Uebersicht
+  for (int i = 0; i < hostCount && i < 4; i++) {
+
+    int col = i % 2;
+    int row = i / 2;
+
+    int x = 8 + col * 156;
+    int y = 151 + row * 52;
+
+    drawHostCard(x, y, 148, hosts[i]);
+  }
+
+  drawFooter();
+}
+
+// =====================================
+// CONTAINER KACHEL
+// =====================================
+
+void drawContainerTile(
+  int x,
+  int y,
+  const ContainerInfo& c
+) {
+
+  const int w = 148;
+  const int h = 49;
+
+  uint16_t color = stateColor(c.state);
+
+  tft.fillRoundRect(x, y, w, h, 6, PANEL);
+
+  tft.fillRoundRect(x, y, 4, h, 2, color);
+
+  tft.setTextColor(WHITE_C, PANEL);
+
+  tft.drawString(
+    shorten(c.name, 18),
+    x + 11,
+    y + 7,
+    2
+  );
+
+  tft.fillCircle(
+    x + 15,
+    y + 35,
+    4,
+    color
+  );
+
+  tft.setTextColor(color, PANEL);
+
+  tft.drawString(
+    stateText(c.state),
+    x + 25,
+    y + 29,
+    1
+  );
+}
+
+// =====================================
+// CONTAINERSEITEN
+// =====================================
+
+void drawHostPage(int hostIndex, int subPage) {
+
+  HostInfo& h = hosts[hostIndex];
+
+  String subtitle =
+    String(h.running) + "/" +
+    String(h.total) + " Running";
+
+  drawHeader(h.name, subtitle);
+
+  if (!h.online || !h.apiOK) {
+
+    tft.setTextColor(RED_C, BG);
+
+    tft.drawCentreString(
+      h.online ? "API FEHLER" : "HOST OFFLINE",
+      160,
+      100,
+      2
+    );
+
+    tft.setTextColor(MUTED, BG);
+
+    tft.drawCentreString(
+      shorten(h.error, 43),
+      160,
+      135,
+      1
+    );
+
+    drawFooter();
+    return;
+  }
+
+  int start = subPage * TILES_PER_PAGE;
+  int end = min(start + TILES_PER_PAGE, h.stored);
+
+  for (int i = start; i < end; i++) {
+
+    int position = i - start;
+
+    int col = position % 2;
+    int row = position / 2;
+
+    int x = 8 + col * 156;
+    int y = 52 + row * 54;
+
+    drawContainerTile(
+      x,
+      y,
+      h.containers[i]
+    );
+  }
+
+  if (h.total == 0) {
+
+    tft.setTextColor(MUTED, BG);
+
+    tft.drawCentreString(
+      "Keine Container vorhanden",
+      160,
+      120,
+      2
+    );
+  }
+
+  if (h.total > h.stored) {
+
+    tft.setTextColor(YELLOW_C, BG);
+
+    tft.drawRightString(
+      "Limit erreicht",
+      309,
+      205,
+      1
+    );
+  }
+
+  drawFooter();
+}
+
+// =====================================
+// AKTUELLE SEITE
+// =====================================
+
+void drawCurrentPage() {
+
+  if (!dataLoaded) {
+
+    drawHeader(
+      "PORTAINER MONITOR",
+      "VERBINDUNGSFEHLER"
+    );
+
+    tft.setTextColor(RED_C, BG);
+
+    tft.drawCentreString(
+      "PORTAINER NICHT VERFUEGBAR",
+      160,
+      100,
+      2
+    );
+
+    tft.setTextColor(MUTED, BG);
+
+    tft.drawCentreString(
+      shorten(lastError, 43),
+      160,
+      135,
+      1
+    );
+
+    drawFooter();
+    return;
+  }
+
+  // Seite 1: Uebersicht
+  if (currentPage == 0) {
+    drawOverview();
+    return;
+  }
+
+  int hostIndex = 0;
+  int subPage = 0;
+
+  resolvePage(hostIndex, subPage);
+
+  if (hostIndex >= 0 && hostIndex < hostCount) {
+    drawHostPage(hostIndex, subPage);
+  } else {
+    currentPage = 0;
+    drawOverview();
+  }
+}
+
+// =====================================
+// TOUCH NAVIGATION
+// =====================================
+
+void nextPage() {
+
+  currentPage =
+    (currentPage + 1) % totalPages();
+
+  Serial.printf(
+    "Seite %d von %d\n",
+    currentPage + 1,
+    totalPages()
+  );
+
+  drawCurrentPage();
+}
+
+void previousPage() {
+
+  currentPage--;
+
+  if (currentPage < 0)
+    currentPage = totalPages() - 1;
+
+  Serial.printf(
+    "Seite %d von %d\n",
+    currentPage + 1,
+    totalPages()
+  );
+
+  drawCurrentPage();
+}
+
+void handleTouch() {
+
+  bool down = touch.touched();
+
+  if (!down) {
+    touchWasDown = false;
+    return;
+  }
+
+  if (touchWasDown) return;
+  touchWasDown = true;
+
+  if (millis() - lastTouch < 250) return;
+
+  TS_Point p = touch.getPoint();
+
+  int rawX =
+    TOUCH_SWAP_XY ? p.y : p.x;
+
+  int screenX = map(
+    rawX,
+    TOUCH_X_MIN,
+    TOUCH_X_MAX,
+    0,
+    319
+  );
+
+  screenX = constrain(screenX, 0, 319);
+
+  if (TOUCH_REVERSE_X)
+    screenX = 319 - screenX;
+
+  Serial.printf(
+    "Touch RAW X:%d Y:%d -> X:%d\n",
+    p.x,
+    p.y,
+    screenX
+  );
+
+  lastTouch = millis();
+
+  if (screenX < 160) {
+    previousPage();
+  } else {
+    nextPage();
+  }
+}
+
+// =====================================
+// WLAN
+// =====================================
+
+void connectWiFi() {
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+  uint32_t started = millis();
+
+  while (
+    WiFi.status() != WL_CONNECTED &&
+    millis() - started < 15000
+  ) {
+    delay(250);
+  }
+
+  Serial.println(
+    WiFi.status() == WL_CONNECTED
+      ? "WLAN verbunden"
+      : "WLAN Fehler"
+  );
+
+  Serial.println(WiFi.localIP());
+}
+
+// =====================================
+// SETUP
+// =====================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  pinMode(21, OUTPUT);
+  digitalWrite(21, HIGH);
+
+  tft.init();
+
+  // Querformat 320 x 240
+  tft.setRotation(1);
+
+  tft.invertDisplay(INVERT_COLORS);
+  tft.fillScreen(BG);
+
+  touchSPI.begin(
+    TOUCH_CLK,
+    TOUCH_MISO,
+    TOUCH_MOSI,
+    TOUCH_CS
+  );
+
+  if (!touch.begin(touchSPI)) {
+    Serial.println("Touch Initialisierung FEHLER");
+  } else {
+    Serial.println("Touch initialisiert");
+  }
+
+  touch.setRotation(1);
+
+  connectWiFi();
+  loadData();
+
+  // Immer mit der Uebersicht starten
+  currentPage = 0;
+
+  drawCurrentPage();
+
+  lastSignature = getSignature();
+  lastUpdate = millis();
+}
+
+// =====================================
+// LOOP
+// =====================================
+
+void loop() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    static uint32_t lastReconnect = 0;
+
+    if (millis() - lastReconnect >= 5000) {
+      WiFi.reconnect();
+      lastReconnect = millis();
+    }
+  }
+
+  // Touch-Navigation
+  handleTouch();
+
+  // Daten alle 10 Sekunden laden.
+  // Keine automatische Seitennavigation!
+  if (millis() - lastUpdate >= UPDATE_MS) {
+
+    loadData();
+    lastUpdate = millis();
+
+    String newSignature = getSignature();
+
+    bool pageChanged = false;
+
+    if (currentPage >= totalPages()) {
+      currentPage = 0;
+      pageChanged = true;
+    }
+
+    if (
+      newSignature != lastSignature ||
+      pageChanged
+    ) {
+
+      drawCurrentPage();
+      lastSignature = newSignature;
+
+      Serial.println("Display aktualisiert");
+
+    } else {
+
+      Serial.println("Keine Displayaenderung");
+    }
+  }
+
+  delay(20);
+}
