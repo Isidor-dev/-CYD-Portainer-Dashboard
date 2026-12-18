@@ -21,7 +21,7 @@ Ein kompaktes Docker- und Portainer-Monitoring-Dashboard für das **ESP32-2432S0
 - USB-Datenkabel, WLAN im selben zugelassenen Netzbereich wie der Portainer-Server.
 - Portainer CE/BE mit bereits eingerichteten Docker-Umgebungen und einem autorisierten **API-Zugriffstoken**.
 - Arduino IDE 2.x und das Boardpaket **esp32 by Espressif Systems**; Boardauswahl: **ESP32 Dev Module**.
-- Bibliotheken: **TFT_eSPI** (Bodmer), **ArduinoJson 7**, **XPT2046_Touchscreen** (Paul Stoffregen). WiFi, HTTPClient und SPI kommen aus dem ESP32-Boardpaket.
+- Bibliotheken: **TFT_eSPI** (Bodmer), **ArduinoJson v7** (Benoit Blanchon), **XPT2046_Touchscreen** (Paul Stoffregen). WiFi, HTTPClient und SPI kommen aus dem ESP32-Boardpaket.
 
 ## Einrichtung (Windows / Arduino IDE)
 
@@ -117,8 +117,8 @@ Die Authentifizierung erfolgt im HTTP-Header `X-API-Key`. Die API-Antworten werd
 - [Portainer API-Dokumentation](https://docs.portainer.io/api/docs)
 - [Portainer API-Zugriff](https://docs.portainer.io/api/access)
 - [Arduino IDE](https://www.arduino.cc/en/software)
-- [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI)
-- [ArduinoJson](https://arduinojson.org/)
-- [XPT2046_Touchscreen](https://github.com/PaulStoffregen/XPT2046_Touchscreen)
+- [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI) (Bodmer)
+- [ArduinoJson](https://arduinojson.org/) (Benoit Blanchon)
+- [XPT2046_Touchscreen](https://github.com/PaulStoffregen/XPT2046_Touchscreen) (Paul Stoffregen)
 
 
