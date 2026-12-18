@@ -1,4 +1,3 @@
-
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
@@ -6,32 +5,33 @@
 #include <SPI.h>
 #include <XPT2046_Touchscreen.h>
 
-// =====================================
+// ======================================
 // KONFIGURATION
-// =====================================
+// ======================================
 
-const char* WIFI_SSID = "DEINE_SSID";
-const char* WIFI_PASS = "DEIN_WLAN_PASSWORT";
+const char* WIFI_SSID = "";
+const char* WIFI_PASS = "";
 
-// Hier deine funktionierende Portainer-Adresse eintragen
-const char* PORTAINER_URL = "http://<IP-PORTAINER-(MASTER)>:<PORT>";
-const char* API_KEY = "DEIN_PORTAINER_ACCESS_TOKEN (ptr....)";
+const char* PORTAINER_URL =
+  "http://IP-PORTAINER(MASTER):PORT";
+
+const char* API_KEY = "ptr_xxxxxxxxxxxxx";
+
+constexpr uint32_t UPDATE_MS = 10000;
+
+constexpr int MAX_HOSTS = 4;
+constexpr int MAX_CONTAINERS = 40;
+constexpr int ITEMS_PER_PAGE = 6;
 
 const bool INVERT_COLORS = true;
 
-const uint32_t UPDATE_MS = 10000;
+// ======================================
+// TOUCHSCREEN
+// ======================================
 
-constexpr int MAX_HOSTS = 6;
-constexpr int MAX_CONTAINERS = 60;
-constexpr int TILES_PER_PAGE = 6;
-
-// =====================================
-// TOUCH HARDWARE
-// =====================================
-
-#define TOUCH_CS 33
-#define TOUCH_IRQ 36
-#define TOUCH_CLK 25
+#define TOUCH_CS   33
+#define TOUCH_IRQ  36
+#define TOUCH_CLK  25
 #define TOUCH_MOSI 32
 #define TOUCH_MISO 39
 
@@ -44,25 +44,30 @@ const int TOUCH_X_MAX = 3800;
 const bool TOUCH_SWAP_XY = false;
 const bool TOUCH_REVERSE_X = false;
 
-// =====================================
+// ======================================
 // DISPLAY
-// =====================================
+// ======================================
 
 TFT_eSPI tft = TFT_eSPI();
+TFT_eSprite screen = TFT_eSprite(&tft);
 
-const uint16_t BG       = TFT_BLACK;
-const uint16_t PANEL    = 0x18C3;
-const uint16_t HEADER   = TFT_BLACK;
-const uint16_t BORDER   = 0x3186;
-const uint16_t WHITE_C  = TFT_WHITE;
-const uint16_t MUTED    = 0xA534;
-const uint16_t GREEN_C  = 0x366A;
-const uint16_t RED_C    = 0xF926;
-const uint16_t YELLOW_C = 0xFE80;
+bool spriteReady = false;
 
-// =====================================
+// RGB565-Farbpalette
+const uint16_t BLACK_C  = 0x0000;
+const uint16_t PANEL    = 0x10A4;
+const uint16_t NAVY     = 0x0863;
+const uint16_t BLUE     = 0x045F;
+const uint16_t CYAN     = 0x5DFF;
+const uint16_t WHITE_C  = 0xFFFF;
+const uint16_t MUTED    = 0xBDF7;
+const uint16_t GREEN_C  = 0x07E0;
+const uint16_t RED_C    = 0xF804;
+const uint16_t YELLOW_C = 0xFFE0;
+
+// ======================================
 // DATENSTRUKTUREN
-// =====================================
+// ======================================
 
 struct ContainerInfo {
   String name;
@@ -93,6 +98,7 @@ int hostCount = 0;
 int currentPage = 0;
 
 bool dataLoaded = false;
+bool touchWasDown = false;
 
 String lastError;
 String lastSignature;
@@ -100,47 +106,146 @@ String lastSignature;
 uint32_t lastUpdate = 0;
 uint32_t lastTouch = 0;
 
-bool touchWasDown = false;
-
-// =====================================
-// HILFSFUNKTIONEN
-// =====================================
+// ======================================
+// GRAFIK-HILFSFUNKTIONEN
+// ======================================
 
 String shorten(String s, int maxLen) {
-  if (maxLen <= 3) return s.substring(0, maxLen);
   if ((int)s.length() <= maxLen) return s;
+  if (maxLen < 4) return s.substring(0, maxLen);
 
   return s.substring(0, maxLen - 3) + "...";
 }
 
 uint16_t stateColor(const String& state) {
   if (state == "running") return GREEN_C;
-
-  if (state == "restarting" || state == "paused")
-    return YELLOW_C;
+  if (state == "restarting" ||
+      state == "paused") return YELLOW_C;
 
   return RED_C;
 }
 
 String stateText(const String& state) {
   if (state == "running") return "RUNNING";
-  if (state == "restarting") return "RESTART";
+  if (state == "restarting") return "RESTARTING";
   if (state == "paused") return "PAUSED";
   if (state == "exited") return "STOPPED";
-  if (state == "created") return "CREATED";
-  if (state == "dead") return "DEAD";
-
-  return shorten(state, 12);
+  return state;
 }
 
-// =====================================
-// PORTAINER API
-// =====================================
+// Einfaches Docker-Symbol mit Containerbloecken
+void drawDockerIcon(int x, int y) {
+
+  const uint16_t DOCKER_BLUE = 0x249F;
+
+  // Container unten
+  for (int i = 0; i < 5; i++) {
+    screen.fillRect(
+      x + 2 + i * 6,
+      y + 12,
+      5, 5,
+      DOCKER_BLUE
+    );
+  }
+
+  // Container mittig
+  for (int i = 0; i < 3; i++) {
+    screen.fillRect(
+      x + 8 + i * 6,
+      y + 6,
+      5, 5,
+      DOCKER_BLUE
+    );
+  }
+
+  // Oberster Container
+  screen.fillRect(x + 14, y, 5, 5, DOCKER_BLUE);
+
+  // Walkoerper
+  screen.fillRoundRect(
+    x + 1, y + 18,
+    31, 9,
+    4, DOCKER_BLUE
+  );
+
+  // Abgerundeter Bauch
+  screen.fillEllipse(
+    x + 16, y + 23,
+    15, 7,
+    DOCKER_BLUE
+  );
+
+  // Schwanzansatz
+  screen.fillTriangle(
+    x + 28, y + 20,
+    x + 35, y + 17,
+    x + 30, y + 25,
+    DOCKER_BLUE
+  );
+
+  // Obere Schwanzflosse
+  screen.fillTriangle(
+    x + 32, y + 19,
+    x + 36, y + 10,
+    x + 39, y + 17,
+    DOCKER_BLUE
+  );
+
+  // Rechte Schwanzspitze
+  screen.fillTriangle(
+    x + 34, y + 17,
+    x + 42, y + 14,
+    x + 39, y + 21,
+    DOCKER_BLUE
+  );
+
+  // Auge
+  screen.fillCircle(
+    x + 29, y + 21,
+    1, BLACK_C
+  );
+}
+
+// Einfaches Container-Wuerfelsymbol
+void drawCube(int x, int y, uint16_t color) {
+  screen.drawLine(x + 8, y, x + 16, y + 5, color);
+  screen.drawLine(x + 16, y + 5, x + 8, y + 10, color);
+  screen.drawLine(x + 8, y + 10, x, y + 5, color);
+  screen.drawLine(x, y + 5, x + 8, y, color);
+
+  screen.drawLine(x, y + 5, x, y + 17, color);
+  screen.drawLine(x + 16, y + 5,
+                  x + 16, y + 17, color);
+  screen.drawLine(x + 8, y + 10,
+                  x + 8, y + 22, color);
+
+  screen.drawLine(x, y + 17,
+                  x + 8, y + 22, color);
+  screen.drawLine(x + 8, y + 22,
+                  x + 16, y + 17, color);
+}
+
+void drawServerIcon(int x, int y) {
+  for (int r = 0; r < 2; r++) {
+    int yy = y + r * 10;
+
+    screen.drawRoundRect(
+      x, yy, 24, 9, 2, CYAN
+    );
+
+    screen.fillCircle(x + 5, yy + 4, 1, CYAN);
+    screen.drawFastHLine(x + 12, yy + 4, 8, CYAN);
+  }
+}
+
+// ======================================
+// API
+// ======================================
 
 bool apiGet(
   const String& path,
   JsonDocument& doc,
-  bool isContainerList = false
+  bool containersOnly = false
 ) {
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -157,7 +262,7 @@ bool apiGet(
   String url = String(PORTAINER_URL) + path;
 
   if (!http.begin(client, url)) {
-    lastError = "HTTP Verbindung fehlgeschlagen";
+    lastError = "HTTP begin Fehler";
     return false;
   }
 
@@ -165,11 +270,8 @@ bool apiGet(
 
   int code = http.GET();
 
-  Serial.printf(
-    "GET %s -> %d\n",
-    url.c_str(),
-    code
-  );
+  Serial.printf("GET %s -> %d\n",
+                url.c_str(), code);
 
   if (code != 200) {
     lastError = code < 0
@@ -180,38 +282,24 @@ bool apiGet(
     return false;
   }
 
-  DeserializationError err;
+  JsonDocument filter;
 
-  if (isContainerList) {
-
-    JsonDocument filter;
-
+  if (containersOnly) {
     filter[0]["Names"][0] = true;
     filter[0]["State"] = true;
-
-    err = deserializeJson(
-      doc,
-      http.getStream(),
-      DeserializationOption::Filter(filter)
-    );
-
   } else {
-
-    // Felder der Umgebungsliste beschraenken
-    JsonDocument filter;
-
     filter[0]["Id"] = true;
     filter[0]["Name"] = true;
     filter[0]["Type"] = true;
     filter[0]["Status"] = true;
     filter[0]["Heartbeat"] = true;
-
-    err = deserializeJson(
-      doc,
-      http.getStream(),
-      DeserializationOption::Filter(filter)
-    );
   }
+
+  DeserializationError err = deserializeJson(
+    doc,
+    http.getStream(),
+    DeserializationOption::Filter(filter)
+  );
 
   http.end();
 
@@ -223,9 +311,44 @@ bool apiGet(
   return true;
 }
 
-// =====================================
+// ======================================
+// CONTAINER SORTIEREN
+// Gestoppte Container ans Ende
+// ======================================
+
+bool isStopped(const String& state) {
+  return state == "exited" ||
+         state == "dead" ||
+         state == "stopped" ||
+         state == "created";
+}
+
+void sortContainers(HostInfo& h) {
+
+  // Stabile Sortierung:
+  // Reihenfolge innerhalb der Gruppen bleibt erhalten.
+
+  for (int i = 1; i < h.stored; i++) {
+
+    ContainerInfo temp = h.containers[i];
+    int j = i;
+
+    while (
+      j > 0 &&
+      isStopped(h.containers[j - 1].state) &&
+      !isStopped(temp.state)
+    ) {
+      h.containers[j] = h.containers[j - 1];
+      j--;
+    }
+
+    h.containers[j] = temp;
+  }
+}
+
+// ======================================
 // DATEN LADEN
-// =====================================
+// ======================================
 
 void loadData() {
 
@@ -241,7 +364,7 @@ void loadData() {
   )) return;
 
   if (!endpoints.is<JsonArray>()) {
-    lastError = "Endpoint JSON ungueltig";
+    lastError = "Ungueltiges Endpoint JSON";
     return;
   }
 
@@ -249,7 +372,7 @@ void loadData() {
 
     int type = ep["Type"] | 0;
 
-    // Docker direkt, Agent, Edge Agent
+    // Direkt, Agent, Edge Agent
     if (type != 1 && type != 2 && type != 4)
       continue;
 
@@ -267,22 +390,20 @@ void loadData() {
     h.apiOK = false;
     h.error = "";
 
-    if (type == 4) {
-      h.online = ep["Heartbeat"] | false;
-    } else {
-      h.online = (ep["Status"] | 0) == 1;
-    }
+    h.online = type == 4
+      ? (ep["Heartbeat"] | false)
+      : ((ep["Status"] | 0) == 1);
 
     Serial.printf(
-      "Host: %s | ID: %d | Typ: %d | Online: %s\n",
+      "Host %s | ID %d | Type %d | Online %d\n",
       h.name.c_str(),
       h.id,
-      h.type,
-      h.online ? "JA" : "NEIN"
+      type,
+      h.online
     );
 
     if (!h.online) {
-      h.error = "Host offline";
+      h.error = "OFFLINE";
       continue;
     }
 
@@ -307,8 +428,8 @@ void loadData() {
 
     for (JsonObject c : containers.as<JsonArray>()) {
 
-      String name = "Unbekannt";
       String state = c["State"] | "unknown";
+      String name = "Unbekannt";
 
       JsonArray names = c["Names"].as<JsonArray>();
 
@@ -329,32 +450,31 @@ void loadData() {
         h.containers[h.stored].state = state;
         h.stored++;
       }
+      // Gestoppte Container nach unten sortieren
+      sortContainers(h);
+
+      Serial.printf(
+        "Container auf %s sortiert: %d\n",
+        h.name.c_str(),
+        h.stored
+      );
     }
   }
 
   dataLoaded = true;
-
-  Serial.printf(
-    "Hostanzahl: %d | Freier RAM: %u\n",
-    hostCount,
-    ESP.getFreeHeap()
-  );
 }
 
-// =====================================
-// ÄNDERUNGEN ERKENNEN
-// =====================================
+// ======================================
+// DATENÄNDERUNGEN ERKENNEN
+// ======================================
 
 String getSignature() {
 
-  String sig =
-    String(dataLoaded) + "|" +
-    String(hostCount) + "|" +
-    lastError + "|" +
-    String(WiFi.status() == WL_CONNECTED);
+  String sig = String(dataLoaded) + "|" +
+               String(hostCount) + "|" +
+               lastError;
 
   for (int i = 0; i < hostCount; i++) {
-
     HostInfo& h = hosts[i];
 
     sig += "|" + String(h.id);
@@ -363,7 +483,6 @@ String getSignature() {
     sig += "|" + String(h.apiOK);
     sig += "|" + String(h.total);
     sig += "|" + String(h.running);
-    sig += "|" + String(h.stored);
     sig += "|" + h.error;
 
     for (int j = 0; j < h.stored; j++) {
@@ -375,27 +494,23 @@ String getSignature() {
   return sig;
 }
 
-// =====================================
+// ======================================
 // SEITENVERWALTUNG
-// =====================================
+// ======================================
 
-int pagesForHost(int hostIndex) {
-
+int pagesForHost(int index) {
   return max(
     1,
-    (hosts[hostIndex].stored + TILES_PER_PAGE - 1)
-      / TILES_PER_PAGE
+    (hosts[index].stored + ITEMS_PER_PAGE - 1)
+      / ITEMS_PER_PAGE
   );
 }
 
 int totalPages() {
+  int pages = 1; // Dashboard
 
-  // Seite 0 ist immer die Gesamtuebersicht
-  int pages = 1;
-
-  for (int i = 0; i < hostCount; i++) {
+  for (int i = 0; i < hostCount; i++)
     pages += pagesForHost(i);
-  }
 
   return pages;
 }
@@ -405,7 +520,6 @@ void resolvePage(int& hostIndex, int& subPage) {
   hostIndex = 0;
   subPage = 0;
 
-  // Seite 0 ist die Uebersicht, daher -1
   int offset = currentPage - 1;
 
   for (int i = 0; i < hostCount; i++) {
@@ -422,82 +536,151 @@ void resolvePage(int& hostIndex, int& subPage) {
   }
 }
 
-// =====================================
-// DISPLAY ELEMENTE
-// =====================================
+// ======================================
+// HEADER UND FOOTER
+// ======================================
 
-void drawHeader(
-  const String& title,
-  const String& subtitle
-) {
+void drawHeader(const String& subtitle) {
 
-  tft.fillScreen(BG);
+  screen.fillSprite(BLACK_C);
 
-  tft.setTextColor(WHITE_C, BG);
-  tft.drawString(shorten(title, 28), 9, 5, 2);
+  drawDockerIcon(5, 3);
+
+  screen.drawString(
+  "PORTAINER MONITOR",
+  52, 8, 2
+  );
 
   bool wifiOK = WiFi.status() == WL_CONNECTED;
 
-  tft.fillCircle(
-    309,
-    13,
-    4,
+  screen.fillCircle(
+    265, 18, 4,
     wifiOK ? GREEN_C : RED_C
   );
 
-  tft.setTextColor(MUTED, BG);
-  tft.drawString(shorten(subtitle, 46), 9, 29, 1);
+  screen.setTextColor(
+    wifiOK ? GREEN_C : RED_C,
+    BLACK_C
+  );
 
-  tft.drawFastHLine(8, 43, 304, BORDER);
+  screen.drawString(
+    wifiOK ? "ONLINE" : "OFF",
+    274, 13, 1
+  );
+
+  screen.setTextColor(CYAN, BLACK_C);
+  screen.drawString(
+    shorten(subtitle, 45), 46, 30, 1
+  );
 }
 
 void drawFooter() {
 
-  tft.fillRect(0, 216, 320, 24, BG);
-  tft.drawFastHLine(8, 216, 304, BORDER);
+  screen.fillRoundRect(
+    5, 211, 310, 27, 5, NAVY
+  );
 
-  tft.setTextColor(WHITE_C, BG);
-  tft.drawString("<", 10, 221, 2);
-  tft.drawRightString(">", 310, 221, 2);
+  screen.drawFastHLine(8, 211, 304, BLUE);
 
-  tft.setTextColor(MUTED, BG);
+  // Linker Navigationsbutton
+  screen.fillRoundRect(
+    11, 214, 38, 21, 6, PANEL
+  );
+  screen.drawRoundRect(
+    11, 214, 38, 21, 6, CYAN
+  );
 
-  String pageText =
+  screen.setTextColor(WHITE_C, PANEL);
+  screen.drawCentreString("<", 30, 216, 2);
+
+  // Rechter Navigationsbutton
+  screen.fillRoundRect(
+    271, 214, 38, 21, 6, PANEL
+  );
+  screen.drawRoundRect(
+    271, 214, 38, 21, 6, CYAN
+  );
+
+  screen.drawCentreString(">", 290, 216, 2);
+
+  screen.setTextColor(WHITE_C, NAVY);
+
+  screen.drawCentreString(
     "Seite " + String(currentPage + 1) +
-    "/" + String(totalPages());
-
-  tft.drawCentreString(pageText, 160, 224, 1);
+    "/" + String(totalPages()),
+    160, 219, 2
+  );
 }
 
-// =====================================
-// STATUSKACHEL
-// =====================================
+// ======================================
+// STATISTIKKACHELN
+// ======================================
 
 void drawStatTile(
   int x,
-  const String& label,
   int value,
+  const String& label,
   uint16_t color
 ) {
-
-  const int y = 53;
+  const int y = 60;
   const int w = 98;
   const int h = 66;
 
-  tft.fillRoundRect(x, y, w, h, 7, PANEL);
+  screen.fillRoundRect(x, y, w, h, 8, PANEL);
+  screen.drawRoundRect(x, y, w, h, 8, color);
 
-  tft.setTextColor(color, PANEL);
+  // Symbol links in der Kachel
+  int iconX = x + 12;
+  int iconY = y + 13;
 
-  tft.drawCentreString(
+  if (label == "TOTAL") {
+
+    // Container-Wuerfel
+    drawCube(iconX, iconY, WHITE_C);
+
+  } else if (label == "RUNNING") {
+
+    // Gruenes Play-Symbol
+    screen.drawRoundRect(
+      iconX, iconY, 27, 28, 7, GREEN_C
+    );
+
+    screen.fillTriangle(
+      iconX + 9,  iconY + 6,
+      iconX + 9,  iconY + 22,
+      iconX + 22, iconY + 14,
+      GREEN_C
+    );
+
+  } else if (label == "OTHER") {
+
+    // Rotes Stop-Quadrat
+    screen.fillRoundRect(
+      iconX + 2, iconY + 2,
+      24, 24, 5, RED_C
+    );
+
+    // Heller Rand
+    screen.drawRoundRect(
+      iconX + 2, iconY + 2,
+      24, 24, 5, WHITE_C
+    );
+  }
+
+  // Zahl rechts vom Symbol
+  screen.setTextColor(color, PANEL);
+
+  screen.drawCentreString(
     String(value),
-    x + w / 2,
-    y + 7,
+    x + 68,
+    y + 8,
     4
   );
 
-  tft.setTextColor(MUTED, PANEL);
+  // Beschriftung unten
+  screen.setTextColor(WHITE_C, PANEL);
 
-  tft.drawCentreString(
+  screen.drawCentreString(
     label,
     x + w / 2,
     y + 48,
@@ -505,18 +688,25 @@ void drawStatTile(
   );
 }
 
-// =====================================
+// ======================================
 // HOSTKACHEL
-// =====================================
+// ======================================
 
-void drawHostCard(
-  int x,
-  int y,
-  int w,
+void drawHostTile(
+  int x, int y,
   const HostInfo& h
 ) {
 
-  tft.fillRoundRect(x, y, w, 48, 6, PANEL);
+  const int w = 148;
+  const int height = 46;
+
+  screen.fillRoundRect(
+    x, y, w, height, 7, PANEL
+  );
+
+  screen.drawRoundRect(
+    x, y, w, height, 7, BLUE
+  );
 
   bool usable = h.online && h.apiOK;
 
@@ -524,171 +714,171 @@ void drawHostCard(
     usable ? GREEN_C :
     h.online ? YELLOW_C : RED_C;
 
-  tft.fillCircle(x + 12, y + 15, 4, color);
-
-  tft.setTextColor(WHITE_C, PANEL);
-
-  tft.drawString(
-    shorten(h.name, w <= 150 ? 15 : 34),
-    x + 22,
-    y + 7,
-    2
+  screen.fillCircle(
+    x + 12, y + 22, 5, color
   );
 
-  String status;
+  drawServerIcon(x + 23, y + 12);
+
+  screen.setTextColor(WHITE_C, PANEL);
+
+  screen.drawString(
+    shorten(h.name, 15),
+    x + 53, y + 8, 2
+  );
+
+  screen.setTextColor(CYAN, PANEL);
+
+  String description;
 
   if (!h.online) {
-    status = "OFFLINE";
+    description = "OFFLINE";
   } else if (!h.apiOK) {
-    status = "API FEHLER";
+    description = "API FEHLER";
   } else {
-    status =
-      String(h.running) + "/" +
-      String(h.total) + " running";
+    description =
+      String(h.total) + " Container " +
+      String(h.running) + " run";
   }
 
-  tft.setTextColor(MUTED, PANEL);
-  tft.drawString(status, x + 22, y + 30, 1);
+  screen.drawString(
+    shorten(description, 21),
+    x + 53, y + 29, 1
+  );
 }
 
-// =====================================
-// GESAMTÜBERSICHT - SEITE 1
-// =====================================
+// ======================================
+// GESAMTÜBERSICHT
+// ======================================
 
 void drawOverview() {
 
-  drawHeader(
-    "PORTAINER MONITOR",
-    ""
-  );
+  drawHeader("DOCKER DASHBOARD");
 
   int total = 0;
   int running = 0;
   int other = 0;
-  int online = 0;
 
   for (int i = 0; i < hostCount; i++) {
-
-    HostInfo& h = hosts[i];
-
-    // Nur erfolgreich abgefragte Hosts zaehlen.
-    if (h.online && h.apiOK) {
-
-      online++;
-
-      total += h.total;
-      running += h.running;
-      other += h.total - h.running;
+    if (hosts[i].online && hosts[i].apiOK) {
+      total += hosts[i].total;
+      running += hosts[i].running;
+      other +=
+        hosts[i].total - hosts[i].running;
     }
   }
 
-  drawStatTile(8, "TOTAL", total, WHITE_C);
-  drawStatTile(111, "RUNNING", running, GREEN_C);
-  drawStatTile(214, "OTHER", other, YELLOW_C);
+  drawStatTile(7, total, "TOTAL", CYAN);
+  drawStatTile(111, running, "RUNNING", GREEN_C);
+  drawStatTile(215, other, "OTHER", RED_C);
 
-  tft.setTextColor(MUTED, BG);
-  tft.drawString("DOCKER HOSTS", 10, 129, 2);
+  screen.setTextColor(WHITE_C, BLACK_C);
+  screen.drawString("DOCKER HOSTS", 10, 136, 2);
 
-  // Maximal 4 Hosts in der Uebersicht
-  for (int i = 0; i < hostCount && i < 4; i++) {
-
-    int col = i % 2;
-    int row = i / 2;
-
-    int x = 8 + col * 156;
-    int y = 151 + row * 52;
-
-    drawHostCard(x, y, 148, hosts[i]);
+  // Zwei Hosts nebeneinander
+  for (int i = 0; i < hostCount && i < 2; i++) {
+    int x = 8 + i * 156;
+    drawHostTile(x, 158, hosts[i]);
   }
 
   drawFooter();
 }
 
-// =====================================
-// CONTAINER KACHEL
-// =====================================
+// ======================================
+// CONTAINERKACHELN
+// ======================================
 
 void drawContainerTile(
-  int x,
-  int y,
+  int x, int y,
   const ContainerInfo& c
 ) {
 
   const int w = 148;
-  const int h = 49;
+  const int h = 48;
 
   uint16_t color = stateColor(c.state);
 
-  tft.fillRoundRect(x, y, w, h, 6, PANEL);
+  screen.fillRoundRect(
+    x, y, w, h, 6, PANEL
+  );
 
-  tft.fillRoundRect(x, y, 4, h, 2, color);
+  screen.drawRoundRect(
+    x, y, w, h, 6, BLUE
+  );
 
-  tft.setTextColor(WHITE_C, PANEL);
+  screen.fillRoundRect(
+    x, y, 5, h, 2, color
+  );
 
-  tft.drawString(
-    shorten(c.name, 18),
-    x + 11,
-    y + 7,
+  drawCube(
+    x + 12,
+    y + 12,
+    WHITE_C
+  );
+
+  screen.setTextColor(WHITE_C, PANEL);
+
+  screen.drawString(
+    shorten(c.name, 15),
+    x + 39,
+    y + 6,
     2
   );
 
-  tft.fillCircle(
-    x + 15,
-    y + 35,
+  screen.fillCircle(
+    x + 44,
+    y + 32,
     4,
     color
   );
 
-  tft.setTextColor(color, PANEL);
+  screen.setTextColor(color, PANEL);
 
-  tft.drawString(
+  screen.drawString(
     stateText(c.state),
-    x + 25,
-    y + 29,
+    x + 54,
+    y + 27,
     1
   );
 }
 
-// =====================================
-// CONTAINERSEITEN
-// =====================================
+// ======================================
+// HOSTSEITE
+// ======================================
 
-void drawHostPage(int hostIndex, int subPage) {
+void drawHostPage(int index, int subPage) {
 
-  HostInfo& h = hosts[hostIndex];
+  HostInfo& h = hosts[index];
 
   String subtitle =
+    h.name + " | " +
     String(h.running) + "/" +
     String(h.total) + " Running";
 
-  drawHeader(h.name, subtitle);
+  drawHeader(subtitle);
 
   if (!h.online || !h.apiOK) {
 
-    tft.setTextColor(RED_C, BG);
+    screen.setTextColor(RED_C, BLACK_C);
 
-    tft.drawCentreString(
+    screen.drawCentreString(
       h.online ? "API FEHLER" : "HOST OFFLINE",
-      160,
-      100,
-      2
+      160, 100, 2
     );
 
-    tft.setTextColor(MUTED, BG);
+    screen.setTextColor(MUTED, BLACK_C);
 
-    tft.drawCentreString(
+    screen.drawCentreString(
       shorten(h.error, 43),
-      160,
-      135,
-      1
+      160, 132, 1
     );
 
     drawFooter();
     return;
   }
 
-  int start = subPage * TILES_PER_PAGE;
-  int end = min(start + TILES_PER_PAGE, h.stored);
+  int start = subPage * ITEMS_PER_PAGE;
+  int end = min(start + ITEMS_PER_PAGE, h.stored);
 
   for (int i = start; i < end; i++) {
 
@@ -698,126 +888,98 @@ void drawHostPage(int hostIndex, int subPage) {
     int row = position / 2;
 
     int x = 8 + col * 156;
-    int y = 52 + row * 54;
+    int y = 49 + row * 53;
 
     drawContainerTile(
-      x,
-      y,
-      h.containers[i]
+      x, y, h.containers[i]
     );
   }
 
   if (h.total == 0) {
+    screen.setTextColor(MUTED, BLACK_C);
 
-    tft.setTextColor(MUTED, BG);
-
-    tft.drawCentreString(
+    screen.drawCentreString(
       "Keine Container vorhanden",
-      160,
-      120,
-      2
+      160, 110, 2
     );
   }
 
   if (h.total > h.stored) {
-
-    tft.setTextColor(YELLOW_C, BG);
-
-    tft.drawRightString(
+    screen.setTextColor(YELLOW_C, BLACK_C);
+    screen.drawRightString(
       "Limit erreicht",
-      309,
-      205,
-      1
+      310, 203, 1
     );
   }
 
   drawFooter();
 }
 
-// =====================================
-// AKTUELLE SEITE
-// =====================================
+// ======================================
+// DISPLAY AKTUALISIEREN
+// ======================================
 
 void drawCurrentPage() {
 
+  screen.fillSprite(BLACK_C);
+
   if (!dataLoaded) {
+    drawHeader("VERBINDUNGSFEHLER");
 
-    drawHeader(
-      "PORTAINER MONITOR",
-      "VERBINDUNGSFEHLER"
+    screen.setTextColor(RED_C, BLACK_C);
+
+    screen.drawCentreString(
+      "PORTAINER OFFLINE",
+      160, 105, 2
     );
 
-    tft.setTextColor(RED_C, BG);
+    screen.setTextColor(MUTED, BLACK_C);
 
-    tft.drawCentreString(
-      "PORTAINER NICHT VERFUEGBAR",
-      160,
-      100,
-      2
-    );
-
-    tft.setTextColor(MUTED, BG);
-
-    tft.drawCentreString(
+    screen.drawCentreString(
       shorten(lastError, 43),
-      160,
-      135,
-      1
+      160, 130, 1
     );
 
-    drawFooter();
-    return;
-  }
+  } else if (currentPage == 0) {
 
-  // Seite 1: Uebersicht
-  if (currentPage == 0) {
     drawOverview();
-    return;
-  }
 
-  int hostIndex = 0;
-  int subPage = 0;
-
-  resolvePage(hostIndex, subPage);
-
-  if (hostIndex >= 0 && hostIndex < hostCount) {
-    drawHostPage(hostIndex, subPage);
   } else {
-    currentPage = 0;
-    drawOverview();
+
+    int hostIndex = 0;
+    int subPage = 0;
+
+    resolvePage(hostIndex, subPage);
+
+    if (hostIndex >= 0 && hostIndex < hostCount) {
+      drawHostPage(hostIndex, subPage);
+    } else {
+      currentPage = 0;
+      drawOverview();
+    }
+  }
+
+  if (spriteReady) {
+    screen.pushSprite(0, 0);
   }
 }
 
-// =====================================
+// ======================================
 // TOUCH NAVIGATION
-// =====================================
+// ======================================
 
 void nextPage() {
-
   currentPage =
     (currentPage + 1) % totalPages();
-
-  Serial.printf(
-    "Seite %d von %d\n",
-    currentPage + 1,
-    totalPages()
-  );
 
   drawCurrentPage();
 }
 
 void previousPage() {
-
   currentPage--;
 
   if (currentPage < 0)
     currentPage = totalPages() - 1;
-
-  Serial.printf(
-    "Seite %d von %d\n",
-    currentPage + 1,
-    totalPages()
-  );
 
   drawCurrentPage();
 }
@@ -845,8 +1007,7 @@ void handleTouch() {
     rawX,
     TOUCH_X_MIN,
     TOUCH_X_MAX,
-    0,
-    319
+    0, 319
   );
 
   screenX = constrain(screenX, 0, 319);
@@ -854,25 +1015,17 @@ void handleTouch() {
   if (TOUCH_REVERSE_X)
     screenX = 319 - screenX;
 
-  Serial.printf(
-    "Touch RAW X:%d Y:%d -> X:%d\n",
-    p.x,
-    p.y,
-    screenX
-  );
-
   lastTouch = millis();
 
-  if (screenX < 160) {
+  if (screenX < 160)
     previousPage();
-  } else {
+  else
     nextPage();
-  }
 }
 
-// =====================================
+// ======================================
 // WLAN
-// =====================================
+// ======================================
 
 void connectWiFi() {
 
@@ -888,19 +1041,11 @@ void connectWiFi() {
   ) {
     delay(250);
   }
-
-  Serial.println(
-    WiFi.status() == WL_CONNECTED
-      ? "WLAN verbunden"
-      : "WLAN Fehler"
-  );
-
-  Serial.println(WiFi.localIP());
 }
 
-// =====================================
+// ======================================
 // SETUP
-// =====================================
+// ======================================
 
 void setup() {
 
@@ -910,12 +1055,23 @@ void setup() {
   digitalWrite(21, HIGH);
 
   tft.init();
-
-  // Querformat 320 x 240
   tft.setRotation(1);
-
   tft.invertDisplay(INVERT_COLORS);
-  tft.fillScreen(BG);
+
+  tft.fillScreen(BLACK_C);
+
+  // 8 Bit Sprite: weniger RAM als 16 Bit
+  screen.setColorDepth(8);
+
+  spriteReady =
+    screen.createSprite(320, 240) != nullptr;
+
+  if (!spriteReady) {
+    Serial.println("Sprite Speicherfehler");
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+    tft.drawString("Sprite RAM Fehler", 10, 20, 2);
+    return;
+  }
 
   touchSPI.begin(
     TOUCH_CLK,
@@ -924,34 +1080,32 @@ void setup() {
     TOUCH_CS
   );
 
-  if (!touch.begin(touchSPI)) {
-    Serial.println("Touch Initialisierung FEHLER");
-  } else {
-    Serial.println("Touch initialisiert");
-  }
-
+  touch.begin(touchSPI);
   touch.setRotation(1);
 
   connectWiFi();
+
   loadData();
 
-  // Immer mit der Uebersicht starten
   currentPage = 0;
-
   drawCurrentPage();
 
   lastSignature = getSignature();
   lastUpdate = millis();
 }
 
-// =====================================
+// ======================================
 // LOOP
-// =====================================
+// ======================================
 
 void loop() {
 
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!spriteReady) {
+    delay(1000);
+    return;
+  }
 
+  if (WiFi.status() != WL_CONNECTED) {
     static uint32_t lastReconnect = 0;
 
     if (millis() - lastReconnect >= 5000) {
@@ -960,11 +1114,8 @@ void loop() {
     }
   }
 
-  // Touch-Navigation
   handleTouch();
 
-  // Daten alle 10 Sekunden laden.
-  // Keine automatische Seitennavigation!
   if (millis() - lastUpdate >= UPDATE_MS) {
 
     loadData();
@@ -979,19 +1130,10 @@ void loop() {
       pageChanged = true;
     }
 
-    if (
-      newSignature != lastSignature ||
-      pageChanged
-    ) {
-
+    if (newSignature != lastSignature || pageChanged) {
       drawCurrentPage();
       lastSignature = newSignature;
-
       Serial.println("Display aktualisiert");
-
-    } else {
-
-      Serial.println("Keine Displayaenderung");
     }
   }
 
